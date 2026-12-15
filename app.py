@@ -359,6 +359,7 @@ def route_alerts():
         "alerts": alerts
     })
 
+@app.route("/api/chat", methods=["POST"])
 def chat():
     data = request.get_json(silent=True) or {}
     question = data.get("message", "").strip()
