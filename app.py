@@ -69,49 +69,42 @@ WEATHER_CACHE_SECONDS = 900
 WEATHER_RETRY_SECONDS = 300
 
 
+
 def get_weather_data():
     now = time.time()
 
-    # Dùng dữ liệu đã lưu nếu còn mới
+    # Dùng dữ liệu cache nếu còn mới
     if (
         _weather_cache["data"] is not None
         and now - _weather_cache["time"] < WEATHER_CACHE_SECONDS
     ):
         return _weather_cache["data"], False
 
-    # Tránh gọi liên tục khi API đang lỗi
+    # Tránh gọi API liên tục khi cả hai nguồn lỗi
     if (
         _weather_cache["data"] is None
         and now - _weather_cache["last_error_time"] < WEATHER_RETRY_SECONDS
     ):
         return None, False
 
+    # 1. Thử Open-Meteo trước
     params = {
         "latitude": 16.55,
         "longitude": 107.55,
         "current": (
-            "temperature_2m,"
-            "apparent_temperature,"
-            "relative_humidity_2m,"
-            "precipitation,"
-            "weather_code,"
-            "wind_speed_10m,"
-            "wind_gusts_10m"
+            "temperature_2m,apparent_temperature,"
+            "relative_humidity_2m,precipitation,"
+            "weather_code,wind_speed_10m,wind_gusts_10m"
         ),
         "hourly": (
-            "temperature_2m,"
-            "precipitation_probability,"
-            "precipitation,"
-            "wind_speed_10m,"
-            "wind_gusts_10m,"
-            "weather_code"
+            "temperature_2m,precipitation_probability,"
+            "precipitation,wind_speed_10m,"
+            "wind_gusts_10m,weather_code"
         ),
         "daily": (
-            "temperature_2m_max,"
-            "temperature_2m_min,"
+            "temperature_2m_max,temperature_2m_min,"
             "precipitation_probability_max,"
-            "precipitation_sum,"
-            "wind_speed_10m_max"
+            "precipitation_sum,wind_speed_10m_max"
         ),
         "forecast_days": 3,
         "timezone": "Asia/Ho_Chi_Minh"
@@ -120,24 +113,132 @@ def get_weather_data():
     url = "https://api.open-meteo.com/v1/forecast?" + urlencode(params)
 
     try:
-        with urlopen(url, timeout=20) as response:
+        with urlopen(url, timeout=15) as response:
             data = json.loads(response.read().decode("utf-8"))
+
+        data["source_name"] = "Open-Meteo"
 
         _weather_cache["data"] = data
         _weather_cache["time"] = time.time()
         _weather_cache["last_error_time"] = 0
 
+        print("Đã lấy dữ liệu từ Open-Meteo")
         return data, False
 
-    except Exception as error:
-        print("Lỗi thời tiết:", error)
-        _weather_cache["last_error_time"] = time.time()
+    except Exception as primary_error:
+        print("Open-Meteo lỗi:", primary_error)
 
-        # Dùng dữ liệu cũ nếu có, nhưng đánh dấu đã cũ
-        if _weather_cache["data"] is not None:
-            return _weather_cache["data"], True
+    # 2. Open-Meteo lỗi thì chuyển sang WeatherAPI
+    api_key = os.getenv("WEATHER_API_KEY")
 
-        return None, False
+    if api_key:
+        try:
+            weather_params = {
+                "key": api_key,
+                "q": "16.55,107.55",
+                "days": 2,
+                "aqi": "no",
+                "alerts": "no"
+            }
+
+            weather_url = (
+                "https://api.weatherapi.com/v1/forecast.json?"
+                + urlencode(weather_params)
+            )
+
+            with urlopen(weather_url, timeout=15) as response:
+                raw = json.loads(response.read().decode("utf-8"))
+
+            current_raw = raw["current"]
+            forecast = raw["forecast"]["forecastday"]
+
+            # Mã thời tiết dông của WeatherAPI
+            thunder_codes = [1087, 1273, 1276, 1279, 1282]
+
+            current_code = (
+                95 if current_raw["condition"]["code"] in thunder_codes
+                else 0
+            )
+
+            hours = []
+            for day in forecast:
+                for hour in day["hour"]:
+                    code = hour["condition"]["code"]
+                    hours.append({
+                        "time": hour["time"],
+                        "temperature_2m": hour["temp_c"],
+                        "precipitation_probability": hour["chance_of_rain"],
+                        "precipitation": hour["precip_mm"],
+                        "wind_speed_10m": hour["wind_kph"],
+                        "wind_gusts_10m": hour["gust_kph"],
+                        "weather_code": 95 if code in thunder_codes else 0
+                    })
+
+            daily = raw["forecast"]["forecastday"]
+
+            data = {
+                "current": {
+                    "time": current_raw["last_updated"],
+                    "temperature_2m": current_raw["temp_c"],
+                    "apparent_temperature": current_raw["feelslike_c"],
+                    "relative_humidity_2m": current_raw["humidity"],
+                    "precipitation": current_raw["precip_mm"],
+                    "weather_code": current_code,
+                    "wind_speed_10m": current_raw["wind_kph"],
+                    "wind_gusts_10m": current_raw["gust_kph"]
+                },
+                "hourly": {
+                    "time": [h["time"] for h in hours],
+                    "temperature_2m": [h["temperature_2m"] for h in hours],
+                    "precipitation_probability": [
+                        h["precipitation_probability"] for h in hours
+                    ],
+                    "precipitation": [h["precipitation"] for h in hours],
+                    "wind_speed_10m": [h["wind_speed_10m"] for h in hours],
+                    "wind_gusts_10m": [h["wind_gusts_10m"] for h in hours],
+                    "weather_code": [h["weather_code"] for h in hours]
+                },
+                "daily": {
+                    "time": [d["date"] for d in daily],
+                    "temperature_2m_max": [
+                        d["day"]["maxtemp_c"] for d in daily
+                    ],
+                    "temperature_2m_min": [
+                        d["day"]["mintemp_c"] for d in daily
+                    ],
+                    "precipitation_probability_max": [
+                        d["day"]["daily_chance_of_rain"] for d in daily
+                    ],
+                    "precipitation_sum": [
+                        d["day"]["totalprecip_mm"] for d in daily
+                    ],
+                    "wind_speed_10m_max": [
+                        d["day"]["maxwind_kph"] for d in daily
+                    ]
+                },
+                "source_name": "WeatherAPI"
+            }
+
+            _weather_cache["data"] = data
+            _weather_cache["time"] = time.time()
+            _weather_cache["last_error_time"] = 0
+
+            print("Đã chuyển sang WeatherAPI thành công")
+            return data, False
+
+        except Exception as backup_error:
+            print("WeatherAPI cũng bị lỗi:", backup_error)
+
+    else:
+        print("Chưa cấu hình WEATHER_API_KEY")
+
+    # 3. Cả hai nguồn đều lỗi
+    _weather_cache["last_error_time"] = time.time()
+
+    if _weather_cache["data"] is not None:
+        return _weather_cache["data"], True
+
+    return None, False
 
 
 # =====================================
@@ -242,7 +343,7 @@ def route_alerts():
             "warning" if alerts else "no_warning"
         ),
         "scope": "weather_only",
-        "source": "Open-Meteo",
+        "source": weather_data.get("source_name", "Unknown"),
         "checked_at": current.get("time"),
         "message": (
             "Dữ liệu thời tiết đang được sử dụng từ bản lưu cũ. "
