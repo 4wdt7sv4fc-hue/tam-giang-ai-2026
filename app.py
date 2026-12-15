@@ -54,12 +54,38 @@ def serve_frontend(filename):
     return send_from_directory(app.root_path, filename)
 
 
+
 # =====================================
-# WEATHER API - TAM GIANG
+# SHARED WEATHER API - TAM GIANG
 # =====================================
 
-@app.route("/api/weather", methods=["GET"])
-def weather():
+_weather_cache = {
+    "time": 0,
+    "data": None,
+    "last_error_time": 0
+}
+
+WEATHER_CACHE_SECONDS = 900
+WEATHER_RETRY_SECONDS = 300
+
+
+def get_weather_data():
+    now = time.time()
+
+    # Dùng dữ liệu đã lưu nếu còn mới
+    if (
+        _weather_cache["data"] is not None
+        and now - _weather_cache["time"] < WEATHER_CACHE_SECONDS
+    ):
+        return _weather_cache["data"], False
+
+    # Tránh gọi liên tục khi API đang lỗi
+    if (
+        _weather_cache["data"] is None
+        and now - _weather_cache["last_error_time"] < WEATHER_RETRY_SECONDS
+    ):
+        return None, False
+
     params = {
         "latitude": 16.55,
         "longitude": 107.55,
@@ -76,7 +102,9 @@ def weather():
             "temperature_2m,"
             "precipitation_probability,"
             "precipitation,"
-            "wind_speed_10m"
+            "wind_speed_10m,"
+            "wind_gusts_10m,"
+            "weather_code"
         ),
         "daily": (
             "temperature_2m_max,"
@@ -86,171 +114,150 @@ def weather():
             "wind_speed_10m_max"
         ),
         "forecast_days": 3,
-        "timezone": "Asia/Bangkok"
-    }
-
-    url = "https://api.open-meteo.com/v1/forecast?" + urlencode(params)
-
-    try:
-        with urlopen(url, timeout=15) as response:
-            weather_data = json.loads(
-                response.read().decode("utf-8")
-            )
-
-        return jsonify(weather_data)
-
-    except Exception as error:
-        print("Lỗi thời tiết:", error)
-
-        return jsonify({
-            "error": "Không thể lấy dữ liệu thời tiết."
-        }), 503
-
-
-# =====================================
-# AUTOMATIC ROUTE ALERTS - TAM GIANG
-# =====================================
-
-_alert_cache = {
-    "time": 0,
-    "data": None
-}
-
-@app.route("/api/route-alerts", methods=["GET"])
-def route_alerts():
-    # Cache 10 phút để tránh gọi API thời tiết liên tục
-    now = time.time()
-
-    if _alert_cache["data"] and now - _alert_cache["time"] < 600:
-        return jsonify(_alert_cache["data"])
-
-    params = {
-        "latitude": 16.55,
-        "longitude": 107.55,
-        "current": (
-            "temperature_2m,"
-            "precipitation,"
-            "weather_code,"
-            "wind_speed_10m,"
-            "wind_gusts_10m"
-        ),
-        "hourly": (
-            "precipitation_probability,"
-            "precipitation,"
-            "wind_speed_10m,"
-            "wind_gusts_10m,"
-            "weather_code"
-        ),
-        "forecast_days": 2,
         "timezone": "Asia/Ho_Chi_Minh"
     }
 
     url = "https://api.open-meteo.com/v1/forecast?" + urlencode(params)
 
     try:
-        with urlopen(url, timeout=15) as response:
-            weather_data = json.loads(
-                response.read().decode("utf-8")
-            )
+        with urlopen(url, timeout=20) as response:
+            data = json.loads(response.read().decode("utf-8"))
 
-        current = weather_data.get("current", {})
-        hourly = weather_data.get("hourly", {})
+        _weather_cache["data"] = data
+        _weather_cache["time"] = time.time()
+        _weather_cache["last_error_time"] = 0
 
-        alerts = []
+        return data, False
 
-        # 1. Kiểm tra dông bão hiện tại
-        weather_code = current.get("weather_code")
+    except Exception as error:
+        print("Lỗi thời tiết:", error)
+        _weather_cache["last_error_time"] = time.time()
 
-        if weather_code in [95, 96, 99]:
-            alerts.append({
-                "type": "storm",
-                "level": "danger",
-                "title": "Cảnh báo dông bão",
-                "message": (
-                    "Dữ liệu thời tiết ghi nhận có dông bão "
-                    "tại khu vực Tam Giang. "
-                    "Du khách nên kiểm tra điều kiện an toàn "
-                    "trước khi tiếp tục hành trình."
-                )
-            })
+        # Dùng dữ liệu cũ nếu có, nhưng đánh dấu đã cũ
+        if _weather_cache["data"] is not None:
+            return _weather_cache["data"], True
 
-        # 2. Kiểm tra gió giật hiện tại
-        wind_gust = current.get("wind_gusts_10m")
+        return None, False
 
-        if wind_gust is not None and wind_gust >= 50:
-            alerts.append({
-                "type": "strong_wind",
-                "level": "warning",
-                "title": "Cảnh báo gió giật mạnh",
-                "message": (
-                    f"Gió giật hiện tại khoảng {wind_gust} km/h. "
-                    "Du khách nên thận trọng với hoạt động "
-                    "tham quan trên đầm và di chuyển bằng thuyền."
-                )
-            })
 
-        # 3. Kiểm tra mưa lớn trong 24 giờ tới
-        probabilities = hourly.get(
-            "precipitation_probability", []
-        )[:24]
+# =====================================
+# WEATHER API
+# =====================================
 
-        rainfall = hourly.get("precipitation", [])[:24]
+@app.route("/api/weather", methods=["GET"])
+def weather():
+    data, is_stale = get_weather_data()
 
-        max_probability = max(
-            [x for x in probabilities if x is not None],
-            default=0
-        )
+    if data is None:
+        return jsonify({
+            "error": "Chưa lấy được dữ liệu thời tiết. Vui lòng thử lại sau."
+        }), 503
 
-        max_rainfall = max(
-            [x for x in rainfall if x is not None],
-            default=0
-        )
+    result = dict(data)
+    result["data_status"] = "stale" if is_stale else "fresh"
 
-        if max_probability >= 70 and max_rainfall >= 5:
-            alerts.append({
-                "type": "heavy_rain",
-                "level": "warning",
-                "title": "Dự báo nguy cơ mưa lớn",
-                "message": (
-                    "Dự báo 24 giờ tới có khả năng mưa cao "
-                    f"(xác suất cao nhất {max_probability}%, "
-                    f"lượng mưa theo giờ cao nhất {max_rainfall} mm). "
-                    "Du khách nên theo dõi thời tiết và cân nhắc "
-                    "điều chỉnh lịch trình."
-                )
-            })
+    return jsonify(result)
 
-        result = {
-            "status": "warning" if alerts else "no_warning",
+
+# =====================================
+# AUTOMATIC ROUTE ALERTS
+# =====================================
+
+@app.route("/api/route-alerts", methods=["GET"])
+def route_alerts():
+    weather_data, is_stale = get_weather_data()
+
+    if weather_data is None:
+        return jsonify({
+            "status": "unavailable",
             "scope": "weather_only",
-            "source": "Open-Meteo",
-            "checked_at": current.get("time"),
+            "message": "Chưa lấy được dữ liệu thời tiết. Vui lòng thử lại sau.",
+            "alerts": []
+        }), 503
+
+    current = weather_data.get("current", {})
+    hourly = weather_data.get("hourly", {})
+
+    alerts = []
+
+    # 1. Dông bão hiện tại
+    weather_code = current.get("weather_code")
+
+    if weather_code in [95, 96, 99]:
+        alerts.append({
+            "type": "storm",
+            "level": "danger",
+            "title": "Cảnh báo dông bão",
             "message": (
+                "Dữ liệu thời tiết ghi nhận có dông bão "
+                "tại khu vực Tam Giang. Du khách nên kiểm tra "
+                "điều kiện an toàn trước khi tiếp tục hành trình."
+            )
+        })
+
+    # 2. Gió giật mạnh
+    wind_gust = current.get("wind_gusts_10m")
+
+    if wind_gust is not None and wind_gust >= 50:
+        alerts.append({
+            "type": "strong_wind",
+            "level": "warning",
+            "title": "Cảnh báo gió giật mạnh",
+            "message": (
+                f"Gió giật hiện tại khoảng {wind_gust} km/h. "
+                "Du khách nên thận trọng khi tham quan trên đầm."
+            )
+        })
+
+    # 3. Nguy cơ mưa lớn trong 24 giờ
+    probabilities = hourly.get("precipitation_probability", [])[:24]
+    rainfall = hourly.get("precipitation", [])[:24]
+
+    max_probability = max(
+        [x for x in probabilities if x is not None],
+        default=0
+    )
+
+    max_rainfall = max(
+        [x for x in rainfall if x is not None],
+        default=0
+    )
+
+    if max_probability >= 80:
+        alerts.append({
+            "type": "heavy_rain",
+            "level": "warning",
+            "title": "Dự báo nguy cơ mưa lớn",
+            "message": (
+                "Dự báo 24 giờ tới có khả năng mưa cao "
+                f"(xác suất cao nhất {max_probability}%, "
+                f"lượng mưa theo giờ cao nhất {max_rainfall} mm). "
+                "Du khách nên theo dõi thời tiết và cân nhắc "
+                "điều chỉnh lịch trình."
+            )
+        })
+
+    return jsonify({
+        "status": "stale" if is_stale else (
+            "warning" if alerts else "no_warning"
+        ),
+        "scope": "weather_only",
+        "source": "Open-Meteo",
+        "checked_at": current.get("time"),
+        "message": (
+            "Dữ liệu thời tiết đang được sử dụng từ bản lưu cũ. "
+            "Thông tin có thể chưa phản ánh điều kiện hiện tại."
+            if is_stale else (
                 "Đã phát hiện dấu hiệu thời tiết cần chú ý."
                 if alerts else
                 "Chưa phát hiện các ngưỡng cảnh báo thời tiết "
                 "được thiết lập. Điều này không đảm bảo "
                 "điều kiện di chuyển an toàn."
-            ),
-            "alerts": alerts
-        }
+            )
+        ),
+        "alerts": alerts
+    })
 
-        _alert_cache["time"] = now
-        _alert_cache["data"] = result
-
-        return jsonify(result)
-
-    except Exception as error:
-        print("Lỗi kiểm tra cảnh báo:", error)
-
-        return jsonify({
-            "status": "unavailable",
-            "scope": "weather_only",
-            "message": "Không thể kiểm tra dữ liệu thời tiết lúc này.",
-            "alerts": []
-        }), 503
-
-@app.route("/api/chat", methods=["POST"])
 def chat():
     data = request.get_json(silent=True) or {}
     question = data.get("message", "").strip()
