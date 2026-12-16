@@ -897,7 +897,7 @@ async function loadTamGiangWeather() {
                     </p>
                 </div>
             `;
-        }).join("");
+        }).slice(1, 4).join("");
 
     } catch (error) {
         console.error("Lỗi thời tiết:", error);
