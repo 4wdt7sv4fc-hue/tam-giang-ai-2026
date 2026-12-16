@@ -1042,3 +1042,54 @@ footer > span {
     color: #173c35;
     box-shadow: 0 5px 22px rgba(0, 0, 0, 0.12);
 }
+/* =====================================
+   FIX LOGO TAM GIANG - DESKTOP & MOBILE
+===================================== */
+
+.brand {
+    display: flex !important;
+    align-items: center !important;
+    justify-content: flex-start;
+    gap: 11px;
+    line-height: 1.15 !important;
+}
+
+.brand > span:last-child {
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    line-height: 1.2 !important;
+    margin: 0;
+    padding: 0;
+}
+
+.brand-mark {
+    flex-shrink: 0;
+    display: grid;
+    place-items: center;
+    line-height: 1 !important;
+}
+
+.brand small {
+    display: block;
+    line-height: 1.2 !important;
+    margin: 3px 0 0;
+    padding: 0;
+}
+
+@media (max-width: 600px) {
+    .brand {
+        align-items: center !important;
+        font-size: 13px;
+        gap: 9px;
+    }
+
+    .brand-mark {
+        width: 37px;
+        height: 37px;
+    }
+
+    .brand small {
+        font-size: 9px;
+    }
+}
